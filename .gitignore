@@ -1,6 +1,10 @@
-# See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
-# dependencies
+# See https://help.github.com/articles/ignoring-files/
+
+# ==========================================
+# NODE.JS / NEXT.JS DEPENDENCIES
+# ==========================================
+
 /node_modules
 /.pnp
 .pnp.*
@@ -10,32 +14,91 @@
 !.yarn/releases
 !.yarn/versions
 
-# testing
+# ==========================================
+# PYTHON
+# ==========================================
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# ==========================================
+# AI MODELS
+# ==========================================
+
+*.onnx
+*.pt
+*.pth
+*.safetensors
+
+voice-engine/models/
+voice-engine/voices/
+
+# ==========================================
+# AUDIO FILES
+# ==========================================
+
+*.wav
+*.mp3
+*.flac
+
+# ==========================================
+# TESTING
+# ==========================================
+
 /coverage
 
-# next.js
+# ==========================================
+# NEXT.JS
+# ==========================================
+
 /.next/
 /out/
 
-# production
+# ==========================================
+# PRODUCTION
+# ==========================================
+
 /build
 
-# misc
-.DS_Store
-*.pem
+# ==========================================
+# ENVIRONMENT FILES
+# ==========================================
 
-# debug
+.env
+.env.*
+!.env.example
+
+# ==========================================
+# VERCEL
+# ==========================================
+
+.vercel
+
+# ==========================================
+# TYPESCRIPT
+# ==========================================
+
+*.tsbuildinfo
+next-env.d.ts
+
+# ==========================================
+# DEBUG / LOGS
+# ==========================================
+
+*.log
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# env files (can opt-in for committing if needed)
-.env*
+# ==========================================
+# MISC
+# ==========================================
 
-# vercel
-.vercel
-
-# typescript
-*.tsbuildinfo
-next-env.d.ts
+.DS_Store
+*.pem
