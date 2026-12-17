@@ -5,76 +5,17 @@ import { useRef, useState } from "react";
 import AvatarCanvas from "@/components/AvatarCanvas";
 import VoicePanel from "@/components/VoicePanel";
 
-import type {
-  AvatarState,
-  AvatarVoiceEvent,
-  Phoneme,
-} from "@/lib/avatar-types";
-
-const sequence: Phoneme[] = [
-  "REST", "E", "L", "O", "REST",
-  "A", "U", "M", "REST",
-  "O", "E", "A", "REST",
-];
+import type { AvatarState } from "@/lib/avatar-types";
 
 export default function Home() {
   const [state, setState] = useState<AvatarState>("idle");
-  const [phoneme, setPhoneme] = useState<Phoneme>("REST");
   const [message, setMessage] = useState("SYSTEM READY");
-
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Shared audio level between VoicePanel and AvatarCanvas.
   const mouthLevelRef = useRef(0);
 
-  function processVoiceEvent(event: AvatarVoiceEvent) {
-    if (event.type === "start") {
-      setState("speaking");
-      setMessage("VOICE STREAM ACTIVE");
-    }
-
-    if (event.type === "phoneme" && event.phoneme) {
-      setPhoneme(event.phoneme);
-    }
-
-    if (event.type === "end") {
-      setPhoneme("REST");
-      setState("idle");
-      setMessage("SYSTEM READY");
-    }
-  }
-
-  function simulateSpeech() {
-    if (timerRef.current) clearTimeout(timerRef.current);
-
-    processVoiceEvent({ type: "start" });
-
-    let index = 0;
-
-    function next() {
-      if (index >= sequence.length) {
-        processVoiceEvent({ type: "end" });
-        return;
-      }
-
-      processVoiceEvent({
-        type: "phoneme",
-        phoneme: sequence[index],
-        timestamp: performance.now(),
-      });
-
-      index++;
-      timerRef.current = setTimeout(next, 180);
-    }
-
-    next();
-  }
-
   function changeState(next: AvatarState) {
-    if (timerRef.current) clearTimeout(timerRef.current);
-
     setState(next);
-    setPhoneme("REST");
 
     const labels: Record<AvatarState, string> = {
       idle: "SYSTEM READY",
@@ -121,7 +62,6 @@ export default function Home() {
           <div className="flex justify-center mt-2">
             <AvatarCanvas
               state={state}
-              phoneme={phoneme}
               mouthLevelRef={mouthLevelRef}
             />
           </div>
@@ -129,53 +69,12 @@ export default function Home() {
           <p className="text-xs text-green-400 tracking-widest">
             {message}
           </p>
-
-          <p className="text-[10px] text-white/30 mt-2">
-            CURRENT PHONEME: {phoneme}
-          </p>
-        </section>
-
-        <section className="mt-8 border border-white/15 rounded-xl p-5">
-          <p className="text-xs tracking-widest text-white/40 mb-5">
-            MANUAL ANIMATION CONTROLS
-          </p>
-
-          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-            {(
-              ["idle", "listening", "thinking", "expression"] as AvatarState[]
-            ).map((item) => (
-              <button
-                key={item}
-                onClick={() => changeState(item)}
-                className={`border rounded-lg px-4 py-3 text-xs uppercase tracking-wider transition ${
-                  state === item
-                    ? "bg-white text-black border-white"
-                    : "border-white/20 hover:bg-white/10"
-                }`}
-              >
-                {item}
-              </button>
-            ))}
-
-            <button
-              onClick={simulateSpeech}
-              className="col-span-2 sm:col-span-2 rounded-lg bg-white text-black font-semibold text-xs tracking-wider hover:bg-gray-300 transition"
-            >
-              SIMULATE VOICE
-            </button>
-          </div>
         </section>
 
         {/* Actual TTS Voice Interface */}
         <VoicePanel
           mouthLevelRef={mouthLevelRef}
-          onSpeakingChange={(speaking) => {
-            setState(speaking ? "speaking" : "idle");
-            setPhoneme("REST");
-            setMessage(
-              speaking ? "VOICE STREAM ACTIVE" : "SYSTEM READY"
-            );
-          }}
+          onAvatarStateChange={changeState}
         />
 
         <section className="mt-5 border border-white/15 rounded-xl p-5">

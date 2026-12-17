@@ -1,4 +1,7 @@
-
 fastapi
 uvicorn[standard]
+google-genai
 piper-tts
+python-dotenv
+sounddevice
+vosk

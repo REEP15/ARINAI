@@ -4,15 +4,10 @@
 import { useEffect, useRef } from "react";
 import type { RefObject } from "react";
 
-import type {
-  AvatarState,
-  AvatarVoiceEvent,
-  Phoneme,
-} from "@/lib/avatar-types";
+import type { AvatarState } from "@/lib/avatar-types";
 
 interface Props {
   state: AvatarState;
-  phoneme: Phoneme;
   mouthLevelRef: RefObject<number>;
 }
 
@@ -46,16 +41,15 @@ const FACE = [
 
 export default function AvatarCanvas({
   state,
-  phoneme,
   mouthLevelRef,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
-  const liveRef = useRef({ state, phoneme });
+  const liveRef = useRef({ state });
 
   useEffect(() => {
-    liveRef.current = { state, phoneme };
-  }, [state, phoneme]);
+    liveRef.current = { state };
+  }, [state]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -65,23 +59,41 @@ export default function AvatarCanvas({
     if (!ctx) return;
 
     let frame = 0;
-    let blink = 0;
     let nextBlink = 3;
-    let lastTime = 0;
-    let previousState: AvatarState = "idle";
-    let mouthBlend = 0;
+    let pointer = { x: 0, y: 0, active: false };
+    const pupils = [
+      { x: 0, y: 0 },
+      { x: 0, y: 0 },
+    ];
+
+    const trackPointer = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") return;
+      const bounds = canvas.getBoundingClientRect();
+      if (!bounds.width || !bounds.height) return;
+      pointer = {
+        x: ((event.clientX - bounds.left) / bounds.width) * WIDTH,
+        y: ((event.clientY - bounds.top) / bounds.height) * HEIGHT,
+        active: true,
+      };
+    };
+
+    const resetPointer = (event: PointerEvent) => {
+      if (event.relatedTarget === null) pointer.active = false;
+    };
+
+    const resetOnBlur = () => {
+      pointer.active = false;
+    };
+
+    window.addEventListener("pointermove", trackPointer, { passive: true });
+    window.addEventListener("pointerout", resetPointer);
+    window.addEventListener("blur", resetOnBlur);
 
     const draw = (time: number) => {
       frame++;
 
       const seconds = time / 1000;
-      const dt = lastTime
-        ? Math.min((time - lastTime) / 1000, 0.05)
-        : 0;
-
-      lastTime = time;
-
-      const { state, phoneme } = liveRef.current;
+      const { state } = liveRef.current;
 
       ctx.fillStyle = "#000";
       ctx.fillRect(0, 0, WIDTH, HEIGHT);
@@ -95,15 +107,6 @@ export default function AvatarCanvas({
         state === "idle"
           ? Math.sin(seconds * 1.4) * 2
           : 0;
-
-      // Subtle transitions.
-      if (state !== previousState) {
-        previousState = state;
-      }
-
-      mouthBlend +=
-        ((state === "speaking" ? 1 : 0) - mouthBlend) *
-        Math.min(1, dt * 7);
 
       // Face glow.
       ctx.save();
@@ -159,6 +162,43 @@ export default function AvatarCanvas({
 
       ctx.fillText(eyeChar, -eyeOffset, eyeY);
       ctx.fillText(eyeChar, eyeOffset, eyeY);
+
+      // Cursor-driven pupils ease toward the pointer only while idle.
+      [-1, 1].forEach((side, index) => {
+        const eyeCenterX = WIDTH / 2 + side * eyeOffset;
+        const eyeCenterY = HEIGHT / 2 + eyeY + idleMove;
+        let targetX = 0;
+        let targetY = 0;
+
+        if (state === "idle" && pointer.active && !isBlinking) {
+          const rawX = pointer.x - eyeCenterX;
+          const rawY = pointer.y - eyeCenterY;
+          const distance = Math.hypot(rawX / 5.5, rawY / 5.5);
+          const scale = distance > 1 ? 1 / distance : 1;
+          targetX = rawX * scale;
+          targetY = rawY * scale;
+        }
+
+        pupils[index].x += (targetX - pupils[index].x) * 0.14;
+        pupils[index].y += (targetY - pupils[index].y) * 0.14;
+
+        if (!isBlinking) {
+          ctx.fillStyle = "#000";
+          ctx.beginPath();
+          ctx.arc(side * eyeOffset, eyeY, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = "#fff";
+          ctx.beginPath();
+          ctx.arc(
+            side * eyeOffset + pupils[index].x,
+            eyeY + pupils[index].y,
+            3,
+            0,
+            Math.PI * 2,
+          );
+          ctx.fill();
+        }
+      });
 
       // Listening animation.
       if (state === "listening") {
@@ -251,6 +291,9 @@ export default function AvatarCanvas({
 
     return () => {
       cancelAnimationFrame(animationId);
+      window.removeEventListener("pointermove", trackPointer);
+      window.removeEventListener("pointerout", resetPointer);
+      window.removeEventListener("blur", resetOnBlur);
     };
   }, [mouthLevelRef]);
 

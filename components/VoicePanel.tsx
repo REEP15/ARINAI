@@ -2,10 +2,11 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { MutableRefObject } from "react";
+import type { AvatarState } from "@/lib/avatar-types";
 
 interface Props {
   mouthLevelRef: MutableRefObject<number>;
-  onSpeakingChange: (speaking: boolean) => void;
+  onAvatarStateChange: (state: AvatarState) => void;
 }
 
 interface ChatMessage {
@@ -13,14 +14,16 @@ interface ChatMessage {
   text: string;
 }
 
-const API = "http://127.0.0.1:8000";
+const API = (
+  process.env.NEXT_PUBLIC_VOICE_ENGINE_URL ?? "http://127.0.0.1:8000"
+).replace(/\/$/, "");
 const POLL_INTERVAL_MS = 300;
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default function VoicePanel({
   mouthLevelRef,
-  onSpeakingChange,
+  onAvatarStateChange,
 }: Props) {
   const [text, setText] = useState("");
   const [status, setStatus] = useState("VOICE ENGINE READY");
@@ -37,6 +40,7 @@ export default function VoicePanel({
   const audioUrlRef = useRef<string | null>(null);
   const listeningRef = useRef(false);
   const submittingRef = useRef(false);
+  const requestAbortRef = useRef<AbortController | null>(null);
 
   function stopAnimation() {
     if (animationRef.current !== null) {
@@ -106,12 +110,17 @@ export default function VoicePanel({
     if (!audio || !cleanText || submittingRef.current) return;
 
     submittingRef.current = true;
+    const controller = new AbortController();
+    requestAbortRef.current = controller;
     setLoading(true);
     setStatus("THINKING");
+    onAvatarStateChange("thinking");
     setText(cleanText);
 
     try {
       audio.pause();
+      audio.onended = null;
+      audio.onerror = null;
       stopAnimation();
 
       if (audioUrlRef.current) {
@@ -130,6 +139,7 @@ export default function VoicePanel({
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ messages: updatedMessages }),
+        signal: controller.signal,
       });
 
       if (!chatResponse.ok) {
@@ -154,13 +164,14 @@ export default function VoicePanel({
         { role: "model", text: reply },
       ];
       setMessages(completedMessages);
-      setText(reply);
+      setText("");
       setStatus("GENERATING VOICE");
 
       const speechResponse = await fetch(`${API}/speak`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ text: reply }),
+        signal: controller.signal,
       });
       if (!speechResponse.ok) {
         throw new Error("Piper failed to generate audio");
@@ -173,7 +184,7 @@ export default function VoicePanel({
 
       audio.onended = () => {
         stopAnimation();
-        onSpeakingChange(false);
+        onAvatarStateChange("idle");
         setStatus("VOICE ENGINE READY");
         URL.revokeObjectURL(audioUrl);
         audioUrlRef.current = null;
@@ -181,7 +192,7 @@ export default function VoicePanel({
 
       audio.onerror = () => {
         stopAnimation();
-        onSpeakingChange(false);
+        onAvatarStateChange("idle");
         setStatus("AUDIO PLAYBACK ERROR");
         URL.revokeObjectURL(audioUrl);
         audioUrlRef.current = null;
@@ -189,15 +200,25 @@ export default function VoicePanel({
 
       startAnalyser(audio);
       await audio.play();
-      onSpeakingChange(true);
+      if (controller.signal.aborted) return;
+      onAvatarStateChange("speaking");
       setStatus("SPEAKING");
     } catch (error) {
       stopAnimation();
-      onSpeakingChange(false);
-      setStatus(error instanceof Error ? error.message : "AI CONNECTION ERROR");
+      onAvatarStateChange("idle");
+      setStatus(
+        controller.signal.aborted
+          ? "VOICE ENGINE READY"
+          : error instanceof Error
+            ? error.message
+            : "AI CONNECTION ERROR",
+      );
     } finally {
       setLoading(false);
       submittingRef.current = false;
+      if (requestAbortRef.current === controller) {
+        requestAbortRef.current = null;
+      }
     }
   }
 
@@ -229,6 +250,7 @@ export default function VoicePanel({
       } catch (error) {
         listeningRef.current = false;
         setListening(false);
+        onAvatarStateChange("idle");
         setStatus(error instanceof Error ? error.message : "MICROPHONE ERROR");
         await fetch(`${API}/listen/stop`, { method: "POST" }).catch(() => undefined);
         return;
@@ -249,14 +271,18 @@ export default function VoicePanel({
       }
       listeningRef.current = true;
       setListening(true);
+      onAvatarStateChange("listening");
       setStatus("LISTENING — SPEAK NOW");
       void pollForTranscript();
     } catch (error) {
+      onAvatarStateChange("idle");
       setStatus(error instanceof Error ? error.message : "MICROPHONE ERROR");
     }
   }
 
   async function stop() {
+    requestAbortRef.current?.abort();
+    onAvatarStateChange("idle");
     await stopListening(false);
     const audio = audioRef.current;
     if (audio) {
@@ -265,7 +291,6 @@ export default function VoicePanel({
       audio.onerror = null;
     }
     stopAnimation();
-    onSpeakingChange(false);
     setStatus("VOICE ENGINE READY");
     if (audioUrlRef.current) {
       URL.revokeObjectURL(audioUrlRef.current);
@@ -279,6 +304,7 @@ export default function VoicePanel({
       void fetch(`${API}/listen/stop`, { method: "POST" }).catch(() => undefined);
       if (animationRef.current !== null) cancelAnimationFrame(animationRef.current);
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+      requestAbortRef.current?.abort();
       void contextRef.current?.close();
     };
   }, []);
@@ -298,6 +324,27 @@ export default function VoicePanel({
         placeholder="Type something for ARIN.AI, or use the microphone..."
         className="w-full resize-y bg-white/5 border border-white/10 rounded-lg p-3 text-sm outline-none focus:border-white/40"
       />
+
+      {messages.length > 0 && (
+        <div className="mt-4 max-h-64 space-y-3 overflow-y-auto" aria-live="polite">
+          {messages.map((message, index) => (
+            <div
+              key={`${index}-${message.role}`}
+              className={`rounded-lg p-3 text-sm ${
+                message.role === "user"
+                  ? "ml-8 bg-white/10"
+                  : "mr-8 border border-white/10"
+              }`}
+            >
+              <p className="mb-1 text-[10px] tracking-widest text-white/40">
+                {message.role === "user" ? "YOU" : "ARIN.AI · AI REPRESENTATION"}
+              </p>
+              <p className="whitespace-pre-wrap">{message.text}</p>
+            </div>
+          ))}
+        </div>
+      )}
+
 
       {liveTranscript && (
         <p className="mt-2 text-xs text-white/50">Recognized: {liveTranscript}</p>

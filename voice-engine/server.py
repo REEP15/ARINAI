@@ -57,6 +57,15 @@ GEMINI_MIN_INTERVAL = float(
     os.getenv("GEMINI_MIN_INTERVAL", "8")
 )
 
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if origin.strip()
+]
+
 if not GEMINI_API_KEY:
     raise RuntimeError("GEMINI_API_KEY is missing from .env")
 
@@ -96,8 +105,7 @@ app = FastAPI(title="ARIN.AI Local Voice Engine")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
+        *CORS_ORIGINS,
     ],
     allow_methods=["POST", "GET"],
     allow_headers=["*"],
@@ -117,10 +125,18 @@ def enforce_gemini_rate_limit(client_id: str) -> None:
     now = time.monotonic()
 
     with _rate_lock:
-        calls = _request_times.setdefault(
-            client_id,
-            deque(),
-        )
+        # Expire idle visitor entries so this single-process limiter
+        # does not grow forever during local development.
+        expired_clients = [
+            key
+            for key, timestamps in _request_times.items()
+            if not timestamps or now - timestamps[-1] >= 60
+        ]
+        for key in expired_clients:
+            _request_times.pop(key, None)
+            _last_request.pop(key, None)
+
+        calls = _request_times.setdefault(client_id, deque())
 
         while calls and now - calls[0] >= 60:
             calls.popleft()
@@ -235,7 +251,8 @@ def speak(request: SpeechRequest):
         )
 
     except Exception as error:
-        raise HTTPException(500, str(error))
+        print(f"[PIPER ERROR] {error}")
+        raise HTTPException(500, "Speech synthesis failed")
 
 
 # ==========================================
@@ -521,12 +538,12 @@ def get_transcript():
 # ==========================================
 
 class ChatMessage(BaseModel):
-    role: str
-    text: str
+    role: str = Field(pattern="^(user|model)$")
+    text: str = Field(min_length=1, max_length=4000)
 
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessage]
+    messages: list[ChatMessage] = Field(min_length=1, max_length=30)
 
 
 @app.post("/chat")
@@ -534,16 +551,10 @@ def chat(
     request: ChatRequest,
     http_request: Request,
 ):
-    if not request.messages:
+    if sum(len(message.text) for message in request.messages) > 16000:
         raise HTTPException(
             400,
-            "Conversation is empty",
-        )
-
-    if len(request.messages) > 30:
-        raise HTTPException(
-            400,
-            "Conversation is too long",
+            "Conversation text exceeds the 16000 character limit",
         )
 
     # Apply limiter before billable Gemini request.
@@ -556,17 +567,11 @@ def chat(
     history = []
 
     for message in request.messages:
-        if message.role not in ("user", "model"):
-            raise HTTPException(
-                400,
-                "Invalid message role",
-            )
-
         history.append({
             "role": message.role,
             "parts": [
                 {
-                    "text": message.text[:4000]
+                    "text": message.text
                 }
             ],
         })
@@ -598,7 +603,8 @@ def chat(
         raise
 
     except Exception as error:
+        print(f"[GEMINI ERROR] {error}")
         raise HTTPException(
             502,
-            f"Gemini request failed: {error}",
+            "Gemini request failed. Please try again later.",
         )

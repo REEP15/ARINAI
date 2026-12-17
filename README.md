@@ -1,36 +1,39 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ARIN.AI
 
-## Getting Started
+ARIN.AI is an AI digital representation of Arin Rohatgi. It is not Arin himself.
+This repository contains the Next.js avatar and chat interface plus a local
+FastAPI voice engine.
 
-First, run the development server:
+## Project layout
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+- `app/` — Next.js App Router entry page and global styles.
+- `components/AvatarCanvas.tsx` — canvas face, state animations and audio-driven mouth.
+- `components/VoicePanel.tsx` — conversation UI, backend requests, audio playback and local microphone polling.
+- `lib/avatar-types.ts` — avatar state and voice-event types.
+- `voice-engine/server.py` — FastAPI `/health`, `/chat`, `/speak` and `/listen/*` routes; Gemini, Piper and Vosk integration.
+- `voice-engine/requirements.txt` — Python packages used by the engine.
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Local development
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+1. Install the JavaScript packages with `npm install`.
+2. Copy `.env.example` to `.env.local` if the API URL needs changing. The default points to `http://127.0.0.1:8000`.
+3. In `voice-engine/`, create a Python environment and install `requirements.txt`.
+4. Copy `voice-engine/.env.example` to `voice-engine/.env`, add a backend-only Gemini API key, and place the configured Piper and Vosk model files under `voice-engine/voices/` and `voice-engine/models/`.
+5. Start the engine from `voice-engine/` with `uvicorn server:app --reload --port 8000`.
+6. In the repository root, start the website with `npm run dev` and open `http://localhost:3000`.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+The `/listen/*` routes capture audio from the machine running FastAPI. This is a
+local prototype workflow; public browser microphone support needs a separate
+audio-upload/streaming endpoint and session design. Do not put `GEMINI_API_KEY`
+in a `NEXT_PUBLIC_` variable.
 
-## Learn More
+## API outline
 
-To learn more about Next.js, take a look at the following resources:
+- `GET /health` — reports engine availability.
+- `POST /chat` — accepts a bounded conversation history and returns a Gemini reply.
+- `POST /speak` — synthesizes bounded text as WAV audio using Piper.
+- `POST /listen/start`, `GET /listen/transcript`, `POST /listen/stop` — local microphone capture and finalized Vosk transcription.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+The in-memory limiter is intended for a single-process prototype. A public,
+multi-instance backend should use session IDs and shared rate-limit storage such
+as Redis, with trusted proxy identity configured by the host.
