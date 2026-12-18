@@ -5,3 +5,4 @@ piper-tts
 python-dotenv
 sounddevice
 vosk
+webrtcvad-wheels>=2.0.14.post1,<3
