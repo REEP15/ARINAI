@@ -1,17 +1,14 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import type { MutableRefObject } from "react";
+import type { FormEvent, MutableRefObject } from "react";
 import type { AvatarState } from "@/lib/avatar-types";
 
 interface Props {
+  state: AvatarState;
+  avatarReady: boolean;
   mouthLevelRef: MutableRefObject<number>;
   onAvatarStateChange: (state: AvatarState) => void;
-}
-
-interface ChatMessage {
-  role: "user" | "model";
-  text: string;
 }
 
 interface VisitorSessionCredentials {
@@ -23,6 +20,8 @@ const API = (
   process.env.NEXT_PUBLIC_VOICE_ENGINE_URL ?? "http://127.0.0.1:8000"
 ).replace(/\/$/, "");
 const POLL_INTERVAL_MS = 300;
+const STARTUP_GREETING = "Welcome to ARIN.AI. What would you like to talk about?";
+const GREETING_SESSION_KEY = "arin-ai-startup-greeting-played";
 const TARGET_SAMPLE_RATE = 16000;
 const RNNOISE_SAMPLE_RATE = 48000;
 let rnnoiseWasmPromise: Promise<ArrayBuffer> | null = null;
@@ -127,20 +126,54 @@ function waitForRnnoiseReady(node: AudioWorkletNode, timeoutMs = 5000) {
   });
 }
 
+function splitIntoSpeechPhrases(text: string): string[] {
+  const sentences = text.match(/[^.!?]+(?:[.!?]+|$)/g) ?? [text];
+  const phrases: string[] = [];
+
+  for (const sentence of sentences) {
+    let words = sentence.trim().split(/\s+/).filter(Boolean);
+    while (words.length > 8) {
+      let boundary = 8;
+      for (let index = 8; index >= 5; index--) {
+        if (/[,;:]$/.test(words[index - 1])) {
+          boundary = index;
+          break;
+        }
+      }
+      phrases.push(words.slice(0, boundary).join(" "));
+      words = words.slice(boundary);
+    }
+    if (words.length) phrases.push(words.join(" "));
+  }
+
+  return phrases.length ? phrases : [text.trim()].filter(Boolean);
+}
+
+function estimatePhraseWeights(phrases: string[]): number[] {
+  return phrases.map((phrase) => {
+    const words = phrase.trim().split(/\s+/).filter(Boolean).length;
+    const pause = /[.!?]["')\]]?$/.test(phrase) ? 0.8 : /[,;:]$/.test(phrase) ? 0.35 : 0;
+    return Math.max(1, words + pause);
+  });
+}
+
 export default function VoicePanel({
+  state,
+  avatarReady,
   mouthLevelRef,
   onAvatarStateChange,
 }: Props) {
-  const [text, setText] = useState("");
+  const [draft, setDraft] = useState("");
   const [status, setStatus] = useState("VOICE ENGINE READY");
   const [loading, setLoading] = useState(false);
+  const [greetingLoading, setGreetingLoading] = useState(false);
   const [listening, setListening] = useState(false);
   const [microphoneStarting, setMicrophoneStarting] = useState(false);
-  const [listeningMode, setListeningMode] = useState<"browser" | "local" | null>(null);
   const [noiseReductionEnabled, setNoiseReductionEnabled] = useState(false);
   const [noiseProcessingMode, setNoiseProcessingMode] = useState<"rnnoise" | "browser" | "off">("off");
   const [liveTranscript, setLiveTranscript] = useState("");
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [subtitlePhrases, setSubtitlePhrases] = useState<string[]>([]);
+  const [activeSubtitleIndex, setActiveSubtitleIndex] = useState(0);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const contextRef = useRef<AudioContext | null>(null);
@@ -157,12 +190,17 @@ export default function VoicePanel({
   const microphoneGainRef = useRef<GainNode | null>(null);
   const rnnoiseNodeRef = useRef<AudioWorkletNode | null>(null);
   const microphoneSocketRef = useRef<WebSocket | null>(null);
+  const microphoneConnectCancelRef = useRef<(() => void) | null>(null);
   const microphoneAttemptRef = useRef(0);
   const finalizedTranscriptRef = useRef(false);
   const sessionRef = useRef<VisitorSessionCredentials | null>(null);
   const sessionCreationRef = useRef<Promise<VisitorSessionCredentials> | null>(null);
   const submittingRef = useRef(false);
   const requestAbortRef = useRef<AbortController | null>(null);
+  const greetingAbortRef = useRef<AbortController | null>(null);
+  const greetingStartedRef = useRef(false);
+  const subtitlePlaybackIdRef = useRef(0);
+  const subtitleTimerRef = useRef<number | null>(null);
 
   function sessionHeaders(credentials: VisitorSessionCredentials) {
     return {
@@ -248,9 +286,175 @@ export default function VoicePanel({
     void context.resume();
   }
 
+  function stopSubtitleProgression() {
+    subtitlePlaybackIdRef.current += 1;
+    if (subtitleTimerRef.current !== null) {
+      window.clearTimeout(subtitleTimerRef.current);
+      subtitleTimerRef.current = null;
+    }
+    if (audioRef.current) audioRef.current.ontimeupdate = null;
+  }
+
+  function beginSubtitleSequence(text: string) {
+    stopSubtitleProgression();
+    const playbackId = subtitlePlaybackIdRef.current;
+    const phrases = splitIntoSpeechPhrases(text);
+    const weights = estimatePhraseWeights(phrases);
+    setSubtitlePhrases(phrases);
+    setActiveSubtitleIndex(0);
+    return { phrases, weights, playbackId };
+  }
+
+  function finishSubtitleSequence(phrases: string[], playbackId: number) {
+    if (subtitlePlaybackIdRef.current !== playbackId) return;
+    if (audioRef.current) audioRef.current.ontimeupdate = null;
+    setActiveSubtitleIndex(Math.max(0, phrases.length - 1));
+    if (subtitleTimerRef.current !== null) window.clearTimeout(subtitleTimerRef.current);
+    subtitleTimerRef.current = window.setTimeout(() => {
+      if (subtitlePlaybackIdRef.current !== playbackId) return;
+      setSubtitlePhrases([]);
+      setActiveSubtitleIndex(0);
+      subtitleTimerRef.current = null;
+    }, 3200);
+  }
+
+  function startEstimatedSubtitleProgression(
+    phrases: string[],
+    playbackId: number,
+    startingIndex: number,
+  ) {
+    if (subtitlePlaybackIdRef.current !== playbackId || !phrases.length) return;
+    let index = Math.max(0, Math.min(startingIndex, phrases.length - 1));
+    setActiveSubtitleIndex(index);
+
+    const advance = () => {
+      subtitleTimerRef.current = null;
+      if (subtitlePlaybackIdRef.current !== playbackId) return;
+      if (index >= phrases.length - 1) {
+        finishSubtitleSequence(phrases, playbackId);
+        return;
+      }
+      index += 1;
+      setActiveSubtitleIndex(index);
+      const weight = estimatePhraseWeights([phrases[index]])[0];
+      subtitleTimerRef.current = window.setTimeout(advance, Math.max(850, weight * 330));
+    };
+
+    const firstWeight = estimatePhraseWeights([phrases[index]])[0];
+    subtitleTimerRef.current = window.setTimeout(advance, Math.max(850, firstWeight * 330));
+  }
+
+  async function playGeneratedSpeech(text: string, signal: AbortSignal) {
+    const { phrases, weights, playbackId } = beginSubtitleSequence(text);
+    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+    let activeIndex = 0;
+    let fallbackStarted = false;
+    let playbackAudioUrl: string | null = null;
+    const stopPlayback = () => {
+      if (subtitlePlaybackIdRef.current !== playbackId) return;
+      if (audioUrlRef.current) audioRef.current?.pause();
+      stopSubtitleProgression();
+    };
+    const startFallback = () => {
+      if (fallbackStarted || signal.aborted) return;
+      fallbackStarted = true;
+      signal.removeEventListener("abort", stopPlayback);
+      startEstimatedSubtitleProgression(phrases, playbackId, activeIndex);
+    };
+    signal.addEventListener("abort", stopPlayback, { once: true });
+
+    try {
+      const speechResponse = await sessionFetch("/speak", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text }),
+        signal,
+      });
+      if (!speechResponse.ok) throw new Error("Piper failed to generate audio");
+
+      const blob = await speechResponse.blob();
+      if (signal.aborted) return;
+      const audio = audioRef.current;
+      if (!audio) throw new Error("Audio playback is unavailable");
+
+      const audioUrl = URL.createObjectURL(blob);
+      playbackAudioUrl = audioUrl;
+      audioUrlRef.current = audioUrl;
+      audio.src = audioUrl;
+      audio.onended = () => {
+        if (subtitlePlaybackIdRef.current !== playbackId) return;
+        signal.removeEventListener("abort", stopPlayback);
+        stopAnimation();
+        onAvatarStateChange("idle");
+        setStatus("VOICE ENGINE READY");
+        URL.revokeObjectURL(audioUrl);
+        audioUrlRef.current = null;
+        finishSubtitleSequence(phrases, playbackId);
+      };
+      audio.onerror = () => {
+        if (subtitlePlaybackIdRef.current !== playbackId) return;
+        signal.removeEventListener("abort", stopPlayback);
+        audio.onended = null;
+        audio.ontimeupdate = null;
+        stopAnimation();
+        onAvatarStateChange("idle");
+        setStatus("AUDIO PLAYBACK ERROR");
+        URL.revokeObjectURL(audioUrl);
+        audioUrlRef.current = null;
+        startFallback();
+      };
+      audio.ontimeupdate = () => {
+        if (subtitlePlaybackIdRef.current !== playbackId) return;
+        const duration = audio.duration;
+        // WAV duration is available, but Piper does not provide phrase alignment.
+        const timelineDuration = Number.isFinite(duration) && duration > 0
+          ? duration
+          : Math.max(1, totalWeight * 0.35);
+        const elapsedWeight = (audio.currentTime / timelineDuration) * totalWeight;
+        let cumulativeWeight = 0;
+        let nextIndex = phrases.length - 1;
+        for (let index = 0; index < weights.length; index++) {
+          cumulativeWeight += weights[index];
+          if (elapsedWeight <= cumulativeWeight) {
+            nextIndex = index;
+            break;
+          }
+        }
+        if (nextIndex !== activeIndex) {
+          activeIndex = nextIndex;
+          setActiveSubtitleIndex(activeIndex);
+        }
+      };
+
+      startAnalyser(audio);
+      await audio.play();
+      if (signal.aborted) return;
+      onAvatarStateChange("speaking");
+      setStatus("SPEAKING");
+    } catch (error) {
+      signal.removeEventListener("abort", stopPlayback);
+      if (subtitlePlaybackIdRef.current === playbackId && !signal.aborted) startFallback();
+      if (playbackAudioUrl && audioUrlRef.current === playbackAudioUrl) {
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          audio.onended = null;
+          audio.onerror = null;
+          audio.ontimeupdate = null;
+          audio.removeAttribute("src");
+        }
+        URL.revokeObjectURL(playbackAudioUrl);
+        audioUrlRef.current = null;
+      }
+      throw error;
+    }
+  }
+
   function releaseBrowserMicrophone() {
     const socket = microphoneSocketRef.current;
     microphoneSocketRef.current = null;
+    microphoneConnectCancelRef.current?.();
+    microphoneConnectCancelRef.current = null;
     if (socket) {
       socket.onopen = null;
       socket.onmessage = null;
@@ -292,14 +496,13 @@ export default function VoicePanel({
     if (context && context.state !== "closed") void context.close().catch(() => undefined);
   }
 
-  async function stopListening(updateStatus = true) {
+  async function stopListening(updateStatus = true, clearTranscript = true) {
     const mode = listeningModeRef.current;
     listeningModeRef.current = null;
-    setListeningMode(null);
     listeningRef.current = false;
     setListening(false);
     setMicrophoneStarting(false);
-    setLiveTranscript("");
+    if (clearTranscript) setLiveTranscript("");
 
     if (mode === "browser") releaseBrowserMicrophone();
     if (mode === "local") {
@@ -318,14 +521,22 @@ export default function VoicePanel({
     if (!audio || !cleanText || submittingRef.current) return;
 
     submittingRef.current = true;
+    greetingAbortRef.current?.abort();
+    setGreetingLoading(false);
+    microphoneAttemptRef.current += 1;
+    releaseBrowserMicrophone();
     const controller = new AbortController();
     requestAbortRef.current = controller;
     setLoading(true);
     setStatus("THINKING");
     onAvatarStateChange("thinking");
-    setText(cleanText);
+    setLiveTranscript(cleanText);
+    stopSubtitleProgression();
 
     try {
+      await stopListening(false, false);
+      if (controller.signal.aborted) return;
+
       audio.pause();
       audio.onended = null;
       audio.onerror = null;
@@ -337,11 +548,6 @@ export default function VoicePanel({
       }
       audio.removeAttribute("src");
       audio.load();
-
-      const updatedMessages: ChatMessage[] = [
-        ...messages,
-        { role: "user", text: cleanText },
-      ];
 
       const chatResponse = await sessionFetch("/chat", {
         method: "POST",
@@ -367,50 +573,9 @@ export default function VoicePanel({
         throw new Error("AI returned an empty response");
       }
 
-      const completedMessages: ChatMessage[] = [
-        ...updatedMessages,
-        { role: "model", text: reply },
-      ];
-      setMessages(completedMessages);
-      setText("");
       setStatus("GENERATING VOICE");
-
-      const speechResponse = await sessionFetch("/speak", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: reply }),
-        signal: controller.signal,
-      });
-      if (!speechResponse.ok) {
-        throw new Error("Piper failed to generate audio");
-      }
-
-      const blob = await speechResponse.blob();
-      const audioUrl = URL.createObjectURL(blob);
-      audioUrlRef.current = audioUrl;
-      audio.src = audioUrl;
-
-      audio.onended = () => {
-        stopAnimation();
-        onAvatarStateChange("idle");
-        setStatus("VOICE ENGINE READY");
-        URL.revokeObjectURL(audioUrl);
-        audioUrlRef.current = null;
-      };
-
-      audio.onerror = () => {
-        stopAnimation();
-        onAvatarStateChange("idle");
-        setStatus("AUDIO PLAYBACK ERROR");
-        URL.revokeObjectURL(audioUrl);
-        audioUrlRef.current = null;
-      };
-
-      startAnalyser(audio);
-      await audio.play();
+      await playGeneratedSpeech(reply, controller.signal);
       if (controller.signal.aborted) return;
-      onAvatarStateChange("speaking");
-      setStatus("SPEAKING");
     } catch (error) {
       stopAnimation();
       onAvatarStateChange("idle");
@@ -430,11 +595,75 @@ export default function VoicePanel({
     }
   }
 
-  async function speak() {
-    if (loading || !text.trim()) return;
-    if (listeningRef.current) await stopListening(false);
-    await submitText(text);
+  async function runStartupGreeting(controller: AbortController) {
+    try {
+      const healthResponse = await fetch(`${API}/health`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (!healthResponse.ok) return;
+      const health = await healthResponse.json();
+      if (health.status !== "online" || health.engine !== "piper" || controller.signal.aborted) return;
+
+      setGreetingLoading(true);
+      setStatus("PREPARING WELCOME");
+      try {
+        sessionStorage.setItem(GREETING_SESSION_KEY, "1");
+      } catch {
+        // The in-memory guard still prevents duplicate starts during this mount.
+      }
+
+      if (!audioRef.current || typeof audioRef.current.play !== "function") return;
+      await playGeneratedSpeech(STARTUP_GREETING, controller.signal);
+    } catch {
+      if (!controller.signal.aborted) {
+        const audio = audioRef.current;
+        if (audio) {
+          audio.pause();
+          audio.onended = null;
+          audio.onerror = null;
+          audio.removeAttribute("src");
+        }
+        if (audioUrlRef.current) {
+          URL.revokeObjectURL(audioUrlRef.current);
+          audioUrlRef.current = null;
+        }
+        stopAnimation();
+        onAvatarStateChange("idle");
+        setStatus("VOICE ENGINE READY");
+      }
+    } finally {
+      if (greetingAbortRef.current === controller) {
+        setGreetingLoading(false);
+        greetingAbortRef.current = null;
+      }
+    }
   }
+
+  useEffect(() => {
+    if (!avatarReady || greetingStartedRef.current) return;
+    greetingStartedRef.current = true;
+    try {
+      if (sessionStorage.getItem(GREETING_SESSION_KEY) === "1") return;
+    } catch {
+      // Continue with the per-mount guard when session storage is unavailable.
+    }
+
+    const controller = new AbortController();
+    greetingAbortRef.current = controller;
+    const timer = window.setTimeout(() => void runStartupGreeting(controller), 0);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (greetingAbortRef.current === controller) {
+        controller.abort();
+        greetingAbortRef.current = null;
+        greetingStartedRef.current = false;
+      }
+    };
+    // The greeting is intentionally tied to the avatar's one-time ready event.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [avatarReady]);
 
   async function pollForTranscript(attempt: number) {
     while (listeningRef.current && attempt === microphoneAttemptRef.current) {
@@ -451,9 +680,8 @@ export default function VoicePanel({
           const transcript = data.transcript.trim();
           listeningRef.current = false;
           listeningModeRef.current = null;
-          setListeningMode(null);
           setListening(false);
-          setLiveTranscript("");
+          setLiveTranscript(transcript);
           await sessionFetch("/listen/stop", { method: "POST" }).catch(() => undefined);
           await submitText(transcript);
           return;
@@ -462,7 +690,6 @@ export default function VoicePanel({
         if (!listeningRef.current || attempt !== microphoneAttemptRef.current) return;
         listeningRef.current = false;
         listeningModeRef.current = null;
-        setListeningMode(null);
         setListening(false);
         onAvatarStateChange("idle");
         setStatus(error instanceof Error ? error.message : "MICROPHONE ERROR");
@@ -473,11 +700,18 @@ export default function VoicePanel({
     }
   }
 
+  function sendTypedMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const message = draft.trim();
+    if (!message || loading || submittingRef.current) return;
+    setDraft("");
+    void submitText(message);
+  }
+
   function failBrowserMicrophone(message: string) {
     microphoneAttemptRef.current += 1;
     const wasListening = listeningModeRef.current === "browser";
     listeningModeRef.current = null;
-    setListeningMode(null);
     listeningRef.current = false;
     setListening(false);
     setMicrophoneStarting(false);
@@ -510,16 +744,15 @@ export default function VoicePanel({
       finalizedTranscriptRef.current = true;
       listeningRef.current = false;
       listeningModeRef.current = null;
-      setListeningMode(null);
       setListening(false);
-      setLiveTranscript("");
+      setLiveTranscript(transcript);
       releaseBrowserMicrophone();
       void submitText(transcript);
     }
   }
 
   async function startBrowserListening() {
-    if (loading || listeningRef.current || microphoneStarting) return;
+    if (loading || greetingLoading || listeningRef.current || microphoneStarting) return;
 
     const attempt = ++microphoneAttemptRef.current;
     setMicrophoneStarting(true);
@@ -626,6 +859,10 @@ export default function VoicePanel({
       if (attempt !== microphoneAttemptRef.current) return;
 
       const credentials = await getVisitorSession();
+      if (attempt !== microphoneAttemptRef.current) {
+        releaseBrowserMicrophone();
+        return;
+      }
       const socketUrl = new URL(`${API}/listen/stream`);
       socketUrl.protocol = socketUrl.protocol === "https:" ? "wss:" : "ws:";
       setStatus("CONNECTING TO SPEECH SERVER");
@@ -634,11 +871,22 @@ export default function VoicePanel({
       microphoneSocketRef.current = socket;
 
       await new Promise<void>((resolve, reject) => {
-        let authenticated = false;
-        const timeout = window.setTimeout(
-          () => {
-            if (!authenticated) reject(new Error("MICROPHONE SERVER CONNECTION TIMED OUT"));
-          },
+        let settled = false;
+        let timeout = 0;
+        const finish = (error?: Error) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timeout);
+          if (microphoneConnectCancelRef.current === cancelConnection) {
+            microphoneConnectCancelRef.current = null;
+          }
+          if (error) reject(error);
+          else resolve();
+        };
+        const cancelConnection = () => finish(new Error("MICROPHONE CONNECTION STOPPED"));
+        microphoneConnectCancelRef.current = cancelConnection;
+        timeout = window.setTimeout(
+          () => finish(new Error("MICROPHONE SERVER CONNECTION TIMED OUT")),
           10000,
         );
         socket.onopen = () => {
@@ -653,26 +901,20 @@ export default function VoicePanel({
           try {
             data = JSON.parse(String(event.data));
           } catch {
-            window.clearTimeout(timeout);
-            reject(new Error("INVALID MICROPHONE SERVER RESPONSE"));
+            finish(new Error("INVALID MICROPHONE SERVER RESPONSE"));
             return;
           }
           if (data.type === "ready") {
-            authenticated = true;
-            window.clearTimeout(timeout);
-            resolve();
+            finish();
           } else if (data.type === "error") {
-            window.clearTimeout(timeout);
-            reject(new Error(data.message ?? "MICROPHONE SESSION AUTHORIZATION FAILED"));
+            finish(new Error(data.message ?? "MICROPHONE SESSION AUTHORIZATION FAILED"));
           }
         };
         socket.onerror = () => {
-          window.clearTimeout(timeout);
-          reject(new Error("COULD NOT CONNECT TO MICROPHONE SERVER"));
+          finish(new Error("COULD NOT CONNECT TO MICROPHONE SERVER"));
         };
         socket.onclose = () => {
-          window.clearTimeout(timeout);
-          reject(new Error("MICROPHONE SERVER CLOSED THE CONNECTION"));
+          finish(new Error("MICROPHONE SERVER CLOSED THE CONNECTION"));
         };
       });
       if (attempt !== microphoneAttemptRef.current) return;
@@ -725,7 +967,6 @@ export default function VoicePanel({
       silentGain.connect(context.destination);
       captureActive = true;
       listeningModeRef.current = "browser";
-      setListeningMode("browser");
       listeningRef.current = true;
       finalizedTranscriptRef.current = false;
       setMicrophoneStarting(false);
@@ -748,7 +989,7 @@ export default function VoicePanel({
   }
 
   async function startLocalListening() {
-    if (loading || listeningRef.current || microphoneStarting) return;
+    if (loading || greetingLoading || listeningRef.current || microphoneStarting) return;
     const attempt = ++microphoneAttemptRef.current;
     setMicrophoneStarting(true);
     try {
@@ -765,7 +1006,6 @@ export default function VoicePanel({
       }
       listeningRef.current = true;
       listeningModeRef.current = "local";
-      setListeningMode("local");
       setMicrophoneStarting(false);
       setListening(true);
       onAvatarStateChange("listening");
@@ -781,6 +1021,9 @@ export default function VoicePanel({
   async function stop() {
     microphoneAttemptRef.current += 1;
     setMicrophoneStarting(false);
+    greetingAbortRef.current?.abort();
+    greetingAbortRef.current = null;
+    setGreetingLoading(false);
     requestAbortRef.current?.abort();
     onAvatarStateChange("idle");
     await stopListening(false);
@@ -793,7 +1036,9 @@ export default function VoicePanel({
       audio.pause();
       audio.onended = null;
       audio.onerror = null;
+      audio.ontimeupdate = null;
     }
+    stopSubtitleProgression();
     stopAnimation();
     setStatus("VOICE ENGINE READY");
     if (audioUrlRef.current) {
@@ -803,11 +1048,21 @@ export default function VoicePanel({
   }
 
   useEffect(() => {
+    const audio = audioRef.current;
     return () => {
       listeningRef.current = false;
       if (animationRef.current !== null) cancelAnimationFrame(animationRef.current);
+      if (subtitleTimerRef.current !== null) window.clearTimeout(subtitleTimerRef.current);
+      subtitlePlaybackIdRef.current += 1;
+      if (audio) {
+        audio.pause();
+        audio.onended = null;
+        audio.onerror = null;
+        audio.ontimeupdate = null;
+      }
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       releaseBrowserMicrophone();
+      greetingAbortRef.current?.abort();
       requestAbortRef.current?.abort();
       void contextRef.current?.close();
       const session = sessionRef.current;
@@ -820,93 +1075,130 @@ export default function VoicePanel({
     };
   }, []);
 
+  const stopDisabled = !loading && !greetingLoading && !listening && !microphoneStarting && state !== "speaking";
+  const statusLabel = microphoneStarting
+    ? "CONNECTING"
+    : greetingLoading
+      ? "GETTING READY"
+    : state === "listening"
+      ? `LISTENING${noiseProcessingMode === "rnnoise" ? " · RNNOISE" : ""}`
+      : state === "thinking"
+        ? "THINKING"
+        : state === "speaking"
+          ? "ARIN.AI SPEAKING"
+          : "READY WHEN YOU ARE";
+  const showError = state === "idle" && !microphoneStarting && !greetingLoading && status !== "VOICE ENGINE READY";
+  const showLocalFallback = showError && (
+    status.includes("UNSUPPORTED") ||
+    status.includes("REQUIRES HTTPS") ||
+    status.includes("MICROPHONE CONNECTION ERROR") ||
+    status.includes("COULD NOT CONNECT TO MICROPHONE SERVER")
+  );
+
   return (
-    <section className="mt-5 border border-white/15 rounded-xl p-5">
-      <div className="flex justify-between items-center mb-4">
-        <p className="text-xs tracking-widest text-white/50">VOICE INTERFACE</p>
-        <span className="text-[10px] text-green-400">{status}</span>
+    <section className="voice-overlay" aria-label="Voice controls and subtitles">
+      <div className="voice-visual-status" data-state={state} role="status" aria-live="polite">
+        <span className="status-dot" aria-hidden="true" />
+        <span>{statusLabel}</span>
       </div>
 
-      <textarea
-        value={text}
-        onChange={(event) => setText(event.target.value)}
-        maxLength={2000}
-        rows={4}
-        placeholder="Type something for ARIN.AI, or use the microphone..."
-        className="w-full resize-y bg-white/5 border border-white/10 rounded-lg p-3 text-sm outline-none focus:border-white/40"
-      />
+      <button
+        type="button"
+        onClick={startBrowserListening}
+        disabled={loading || greetingLoading || listening || microphoneStarting || state === "speaking"}
+        className={`voice-control voice-control-listen${listening ? " is-listening" : ""}`}
+        aria-label={listening ? "Microphone is listening" : "Start listening"}
+        title={listening ? "Listening" : "Start listening"}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="9" y="3" width="6" height="12" rx="3" />
+          <path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3m-4 0h8" />
+        </svg>
+      </button>
 
-      {messages.length > 0 && (
-        <div className="mt-4 max-h-64 space-y-3 overflow-y-auto" aria-live="polite">
-          {messages.map((message, index) => (
-            <div
-              key={`${index}-${message.role}`}
-              className={`rounded-lg p-3 text-sm ${
-                message.role === "user"
-                  ? "ml-8 bg-white/10"
-                  : "mr-8 border border-white/10"
-              }`}
-            >
-              <p className="mb-1 text-[10px] tracking-widest text-white/40">
-                {message.role === "user" ? "YOU" : "ARIN.AI · AI REPRESENTATION"}
-              </p>
-              <p className="whitespace-pre-wrap">{message.text}</p>
-            </div>
-          ))}
-        </div>
-      )}
+      <button
+        type="button"
+        onClick={stop}
+        disabled={stopDisabled}
+        className="voice-control voice-control-stop"
+        aria-label="Stop listening, thinking, or speech"
+        title="Stop"
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="7" y="7" width="10" height="10" rx="1.5" />
+        </svg>
+      </button>
 
-
-      {liveTranscript && (
-        <p className="mt-2 text-xs text-white/50" aria-live="polite">
-          Live transcript: {liveTranscript}
-        </p>
-      )}
-
-      <div className="flex flex-wrap gap-3 mt-3">
-        <button
-          onClick={speak}
-          disabled={loading || listening || microphoneStarting || !text.trim()}
-          className="flex-1 bg-white text-black rounded-lg py-3 text-xs font-bold disabled:opacity-40"
-        >
-          {loading ? "THINKING..." : "SPEAK"}
-        </button>
-
-        <button
-          onClick={startBrowserListening}
-          disabled={loading || listening || microphoneStarting}
-          className="flex-1 border border-white/30 rounded-lg px-4 py-3 text-xs disabled:opacity-40"
-        >
-          {microphoneStarting ? "CONNECTING..." : listeningMode === "browser" ? "BROWSER MIC ACTIVE" : "START BROWSER MIC"}
-        </button>
-
-        <button
-          onClick={startLocalListening}
-          disabled={loading || listening || microphoneStarting}
-          className="border border-white/20 rounded-lg px-4 py-3 text-xs disabled:opacity-40"
-        >
-          {microphoneStarting ? "CONNECTING..." : listeningMode === "local" ? "LOCAL MIC ACTIVE" : "LOCAL MIC FALLBACK"}
-        </button>
-
-        <button
-          onClick={stop}
-          className="border border-white/20 rounded-lg px-6 text-xs"
-        >
-          STOP
-        </button>
-      </div>
-
-      <label className="mt-3 inline-flex items-center gap-2 text-[10px] tracking-wider text-white/45">
+      <label className={`noise-toggle${noiseReductionEnabled ? " is-active" : ""}`}>
         <input
           type="checkbox"
           checked={noiseReductionEnabled}
           onChange={(event) => setNoiseReductionEnabled(event.target.checked)}
-          disabled={listening || microphoneStarting}
-          className="accent-white"
+          disabled={listening || microphoneStarting || loading || greetingLoading}
+          aria-label="Enable optional RNNoise suppression"
         />
-        RNNOISE {noiseReductionEnabled ? "ENABLED" : "DISABLED"}
-        {listeningMode === "browser" && ` · ${noiseProcessingMode === "rnnoise" ? "RNNOISE" : noiseProcessingMode === "browser" ? "BROWSER FALLBACK" : "OFF"}`}
+        <span>NR</span>
       </label>
+
+      {showLocalFallback && (
+        <button type="button" className="local-fallback-link" onClick={startLocalListening}>
+          DEV MIC
+        </button>
+      )}
+
+      {showError && (
+        <p className="voice-action-error" role="alert">{status}</p>
+      )}
+
+      <aside className="voice-transcript" aria-label="Recognized speech">
+        <h2>YOU SAID</h2>
+        <p
+          className={liveTranscript ? "" : "is-placeholder"}
+          aria-live="polite"
+          aria-atomic="true"
+        >
+          {liveTranscript || "YOUR MESSAGE HERE"}
+        </p>
+        <form className="message-form" onSubmit={sendTypedMessage}>
+          <input
+            type="text"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            maxLength={2000}
+            placeholder="Type a message"
+            aria-label="Type a message"
+            autoComplete="off"
+          />
+          <button type="submit" disabled={!draft.trim() || loading}>
+            Send
+          </button>
+        </form>
+      </aside>
+
+      <div className="voice-subtitle" aria-label="ARIN.AI response subtitles">
+        <span className="sr-only" aria-live="polite" aria-atomic="true">
+          {subtitlePhrases[activeSubtitleIndex] ?? ""}
+        </span>
+        {subtitlePhrases
+          .map((phrase, index) => ({ phrase, index }))
+          .filter(({ index }) => Math.abs(index - activeSubtitleIndex) <= 1)
+          .map(({ phrase, index }) => {
+            const position = index === activeSubtitleIndex
+              ? "current"
+              : index < activeSubtitleIndex
+                ? "previous"
+                : "upcoming";
+            return (
+              <span
+                key={index}
+                className={`subtitle-phrase subtitle-${position}`}
+                aria-hidden="true"
+              >
+                {phrase}
+              </span>
+            );
+          })}
+      </div>
 
       <audio ref={audioRef} className="hidden" />
     </section>

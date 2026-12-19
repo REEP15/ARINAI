@@ -4,7 +4,7 @@ import "./globals.css";
 export const metadata: Metadata = {
   title: "ARIN.AI — AI Digital Representation",
   description:
-    "An AI digital representation of Arin Rohatgi. Explore his background and work through text and voice.",
+    "Speak with ARIN.AI, an AI digital representation of Arin Rohatgi.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {

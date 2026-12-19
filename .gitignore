@@ -37,6 +37,9 @@ env/
 
 voice-engine/models/
 voice-engine/voices/
+voice-engine/data/*.sqlite3
+voice-engine/data/*.sqlite3-shm
+voice-engine/data/*.sqlite3-wal
 
 # ==========================================
 # AUDIO FILES

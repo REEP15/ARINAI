@@ -9,6 +9,7 @@ import type { AvatarState } from "@/lib/avatar-types";
 interface Props {
   state: AvatarState;
   mouthLevelRef: RefObject<number>;
+  onReady?: () => void;
 }
 
 const WIDTH = 600;
@@ -42,6 +43,7 @@ const FACE = [
 export default function AvatarCanvas({
   state,
   mouthLevelRef,
+  onReady,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
@@ -116,15 +118,15 @@ export default function AvatarCanvas({
         HEIGHT / 2 + idleMove
       );
 
-      ctx.scale(pulse, pulse);
+      ctx.scale(pulse * 0.96, pulse);
 
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      ctx.font = "bold 15px monospace";
+      ctx.font = "bold 14px monospace";
 
       // Character silhouette.
       const faceRows = FACE.length;
-      const rowHeight = 19;
+      const rowHeight = 18;
 
       FACE.forEach((row, i) => {
         const y =
@@ -135,7 +137,7 @@ export default function AvatarCanvas({
 
           if (char === " ") continue;
 
-          const x = (j - row.length / 2) * 15;
+          const x = (j - row.length / 2) * 14;
 
           const edge = char === "#" || char === ":";
 
@@ -151,17 +153,11 @@ export default function AvatarCanvas({
       const eyeY = -65;
       const eyeOffset = 105;
 
-      const isBlinking =
-        seconds % nextBlink > 0 &&
-        seconds % nextBlink < 0.13;
-
-      const eyeChar = isBlinking ? "—" : "◉";
-
-      ctx.font = "bold 42px monospace";
-      ctx.fillStyle = "#fff";
-
-      ctx.fillText(eyeChar, -eyeOffset, eyeY);
-      ctx.fillText(eyeChar, eyeOffset, eyeY);
+      const blinkTime = (seconds + nextBlink - 0.5) % nextBlink;
+      const blinkAmount = blinkTime < 0.18
+        ? Math.sin((blinkTime / 0.18) * Math.PI)
+        : 0;
+      const eyeHeight = Math.max(1, 16 * (1 - blinkAmount));
 
       // Cursor-driven pupils ease toward the pointer only while idle.
       [-1, 1].forEach((side, index) => {
@@ -170,34 +166,53 @@ export default function AvatarCanvas({
         let targetX = 0;
         let targetY = 0;
 
-        if (state === "idle" && pointer.active && !isBlinking) {
+        if (state === "idle" && pointer.active && blinkAmount < 0.7) {
           const rawX = pointer.x - eyeCenterX;
           const rawY = pointer.y - eyeCenterY;
-          const distance = Math.hypot(rawX / 5.5, rawY / 5.5);
-          const scale = distance > 1 ? 1 / distance : 1;
-          targetX = rawX * scale;
-          targetY = rawY * scale;
+          const directionX = rawX / 105;
+          const directionY = rawY / 85;
+          const directionLength = Math.hypot(directionX, directionY);
+          const directionScale = directionLength > 1 ? 1 / directionLength : 1;
+          targetX = directionX * directionScale * 12;
+          targetY = directionY * directionScale * 4.5;
+
+          // Keep the full iris inside the oval's inner boundary.
+          const pupilDistance = Math.hypot(targetX / 12, targetY / 4.5);
+          if (pupilDistance > 1) {
+            targetX /= pupilDistance;
+            targetY /= pupilDistance;
+          }
         }
 
         pupils[index].x += (targetX - pupils[index].x) * 0.14;
         pupils[index].y += (targetY - pupils[index].y) * 0.14;
 
-        if (!isBlinking) {
-          ctx.fillStyle = "#000";
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(side * eyeOffset, eyeY, 30, eyeHeight, 0, 0, Math.PI * 2);
+        ctx.fillStyle = "#eafaff";
+        ctx.fill();
+        ctx.strokeStyle = "rgba(115, 213, 249, 0.9)";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+
+        if (blinkAmount < 0.7) {
+          const pupilX = side * eyeOffset + pupils[index].x;
+          const pupilY = eyeY + pupils[index].y;
           ctx.beginPath();
-          ctx.arc(side * eyeOffset, eyeY, 5, 0, Math.PI * 2);
+          ctx.arc(pupilX, pupilY, 6, 0, Math.PI * 2);
+          ctx.fillStyle = "#58bfe9";
           ctx.fill();
-          ctx.fillStyle = "#fff";
           ctx.beginPath();
-          ctx.arc(
-            side * eyeOffset + pupils[index].x,
-            eyeY + pupils[index].y,
-            3,
-            0,
-            Math.PI * 2,
-          );
+          ctx.arc(pupilX, pupilY, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = "#071018";
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(pupilX - 1.8, pupilY - 2, 1, 0, Math.PI * 2);
+          ctx.fillStyle = "#fff";
           ctx.fill();
         }
+        ctx.restore();
       });
 
       // Listening animation.
@@ -279,6 +294,8 @@ export default function AvatarCanvas({
         ctx.fillRect(0, y, WIDTH, 1);
       }
 
+      if (frame === 1) onReady?.();
+
       // Random blinking interval.
       if (frame % 180 === 0) {
         nextBlink = 3 + Math.random() * 2;
@@ -295,7 +312,7 @@ export default function AvatarCanvas({
       window.removeEventListener("pointerout", resetPointer);
       window.removeEventListener("blur", resetOnBlur);
     };
-  }, [mouthLevelRef]);
+  }, [mouthLevelRef, onReady]);
 
   return (
     <canvas
