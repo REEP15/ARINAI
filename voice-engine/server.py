@@ -30,6 +30,7 @@ from pydantic import BaseModel, Field
 from google import genai
 from google.genai import types
 from piper_tts import PiperVoice, SynthesisConfig
+from speech_formatting import markdown_to_speech
 from knowledge_rag import (
     DEFAULT_EMBEDDING_MODEL,
     DEFAULT_EMBEDDING_DIMENSIONS,
@@ -519,6 +520,9 @@ async def speak(request: SpeechRequest, http_request: Request):
             400,
             "Text cannot be empty",
         )
+    speech_text = markdown_to_speech(text)
+    if not speech_text:
+        raise HTTPException(400, "Text does not contain any speech content.")
 
     operation = _begin_operation(session)
 
@@ -538,7 +542,7 @@ async def speak(request: SpeechRequest, http_request: Request):
             buffer = io.BytesIO()
             with wave.open(buffer, "wb") as wav_file:
                 voice.synthesize_wav(
-                    text,
+                    speech_text,
                     wav_file,
                     syn_config=config,
                 )

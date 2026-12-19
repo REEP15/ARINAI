@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
 import type { FormEvent, MutableRefObject } from "react";
 import type { AvatarState } from "@/lib/avatar-types";
 
@@ -126,35 +127,151 @@ function waitForRnnoiseReady(node: AudioWorkletNode, timeoutMs = 5000) {
   });
 }
 
-function splitIntoSpeechPhrases(text: string): string[] {
-  const sentences = text.match(/[^.!?]+(?:[.!?]+|$)/g) ?? [text];
-  const phrases: string[] = [];
+function normalizeMarkdownForDisplay(markdown: string): string {
+  let result = markdown
+    .replace(/\[([^\]]+)\]\([^)]*$/, "$1")
+    .replace(/\[([^\]]*)$/, "$1")
+    .replace(/<https?:\/\/[^\s>]*$/, "link")
+    .replace(/^\s{0,3}#{1,6}\s*$/gm, "");
 
-  for (const sentence of sentences) {
-    let words = sentence.trim().split(/\s+/).filter(Boolean);
-    while (words.length > 8) {
-      let boundary = 8;
-      for (let index = 8; index >= 5; index--) {
-        if (/[,;:]$/.test(words[index - 1])) {
-          boundary = index;
-          break;
-        }
-      }
-      phrases.push(words.slice(0, boundary).join(" "));
-      words = words.slice(boundary);
+  for (const delimiter of ["**", "__", "~~"]) {
+    const occurrences = result.split(delimiter).length - 1;
+    if (occurrences % 2 === 1) {
+      const unmatchedIndex = result.lastIndexOf(delimiter);
+      result = result.slice(0, unmatchedIndex) + result.slice(unmatchedIndex + delimiter.length);
     }
-    if (words.length) phrases.push(words.join(" "));
   }
 
+  const singleAsterisks = [...result.matchAll(/(?<!\*)\*(?!\*)/g)]
+    .filter((match) => {
+      const lineStart = result.lastIndexOf("\n", match.index ?? 0) + 1;
+      const beforeMarker = result.slice(lineStart, match.index);
+      const afterMarker = result.slice((match.index ?? 0) + 1);
+      return !(/^\s*$/.test(beforeMarker) && /^\s/.test(afterMarker));
+    });
+  if (singleAsterisks.length % 2 === 1) {
+    const unmatchedIndex = singleAsterisks[singleAsterisks.length - 1].index ?? -1;
+    if (unmatchedIndex >= 0) result = result.slice(0, unmatchedIndex) + result.slice(unmatchedIndex + 1);
+  }
+
+  const singleBackticks = [...result.matchAll(/(?<!`)`(?!`)/g)];
+  if (singleBackticks.length % 2 === 1) {
+    const unmatchedIndex = singleBackticks[singleBackticks.length - 1].index ?? -1;
+    if (unmatchedIndex >= 0) result = result.slice(0, unmatchedIndex) + result.slice(unmatchedIndex + 1);
+  }
+  return result;
+}
+
+function splitIntoSpeechPhrases(text: string): string[] {
+  const phrases: string[] = [];
+  let paragraphLines: string[] = [];
+  let listItems: string[] = [];
+  let codeLines: string[] = [];
+  let codeFence = "";
+
+  const flushParagraph = () => {
+    if (paragraphLines.length) {
+      phrases.push(paragraphLines.join(" ").trim());
+      paragraphLines = [];
+    }
+  };
+  const flushList = () => {
+    if (listItems.length) {
+      phrases.push(...listItems);
+      listItems = [];
+    }
+  };
+  const appendListContinuation = (line: string) => {
+    const lastItem = listItems.length - 1;
+    if (lastItem >= 0) {
+      listItems[lastItem] = `${listItems[lastItem]}\n${line}`;
+    }
+  };
+  const flushCode = () => {
+    if (codeLines.length) {
+      phrases.push(codeLines.join("\n"));
+      codeLines = [];
+      codeFence = "";
+    }
+  };
+
+  for (const line of text.split(/\r?\n/)) {
+    const fence = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (codeFence || fence) {
+      flushParagraph();
+      flushList();
+      if (!codeFence) codeFence = fence?.[1] ?? "";
+      codeLines.push(line);
+      if (fence && fence[1][0] === codeFence[0] && fence[1].length >= codeFence.length && codeLines.length > 1) {
+        flushCode();
+      }
+      continue;
+    }
+
+    if (!line.trim()) {
+      flushParagraph();
+      flushList();
+      continue;
+    }
+    const listItem = line.match(/^(\s{0,3})(?:[-+*]|\d+[.)])\s+(.+)$/);
+    if (listItem) {
+      flushParagraph();
+      listItems.push(line.trim());
+      continue;
+    }
+
+    if (listItems.length && /^\s{2,}\S/.test(line)) {
+      appendListContinuation(line);
+      continue;
+    }
+    flushList();
+    if (/^\s{0,3}#{1,6}\s+/.test(line) || /^\s{0,3}>\s?/.test(line)) {
+      flushParagraph();
+      phrases.push(line.trim());
+    } else if (/^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushParagraph();
+    } else {
+      paragraphLines.push(line.trim());
+    }
+  }
+
+  flushParagraph();
+  flushList();
+  flushCode();
   return phrases.length ? phrases : [text.trim()].filter(Boolean);
 }
 
 function estimatePhraseWeights(phrases: string[]): number[] {
   return phrases.map((phrase) => {
-    const words = phrase.trim().split(/\s+/).filter(Boolean).length;
-    const pause = /[.!?]["')\]]?$/.test(phrase) ? 0.8 : /[,;:]$/.test(phrase) ? 0.35 : 0;
-    return Math.max(1, words + pause);
+    const readableText = phrase
+      .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, "code example")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/`([^`]*)`/g, "$1")
+      .replace(/^\s{0,3}#{1,6}\s+/gm, "")
+      .replace(/^\s{0,3}(?:[-+*]|\d+[.)])\s+/gm, "")
+      .replace(/[*_~]/g, "")
+      .replace(/\s*&\s*/g, " and ");
+    const words = readableText.trim().split(/\s+/).filter(Boolean).length;
+    const pauses = (readableText.match(/[,:;]/g)?.length ?? 0) * 0.12;
+    const sentencePauses = (readableText.match(/[.!?](?:["')\]]|\s|$)/g)?.length ?? 0) * 0.35;
+    return Math.max(1, words + pauses + sentencePauses);
   });
+}
+
+function subtitleIndexAtTime(currentTime: number, duration: number, weights: number[]): number {
+  if (weights.length <= 1) return 0;
+  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
+  const timelineDuration = Number.isFinite(duration) && duration > 0
+    ? duration
+    : Math.max(1, totalWeight * 0.35);
+  if (currentTime >= timelineDuration) return weights.length - 1;
+
+  let elapsedWeight = (Math.max(0, currentTime) / timelineDuration) * totalWeight;
+  for (let index = 0; index < weights.length; index++) {
+    elapsedWeight -= weights[index];
+    if (elapsedWeight < 0) return index;
+  }
+  return weights.length - 1;
 }
 
 export default function VoicePanel({
@@ -200,7 +317,7 @@ export default function VoicePanel({
   const greetingAbortRef = useRef<AbortController | null>(null);
   const greetingStartedRef = useRef(false);
   const subtitlePlaybackIdRef = useRef(0);
-  const subtitleTimerRef = useRef<number | null>(null);
+  const subtitleClearTimerRef = useRef<number | null>(null);
 
   function sessionHeaders(credentials: VisitorSessionCredentials) {
     return {
@@ -288,11 +405,19 @@ export default function VoicePanel({
 
   function stopSubtitleProgression() {
     subtitlePlaybackIdRef.current += 1;
-    if (subtitleTimerRef.current !== null) {
-      window.clearTimeout(subtitleTimerRef.current);
-      subtitleTimerRef.current = null;
+    if (subtitleClearTimerRef.current !== null) {
+      window.clearTimeout(subtitleClearTimerRef.current);
+      subtitleClearTimerRef.current = null;
     }
-    if (audioRef.current) audioRef.current.ontimeupdate = null;
+    const audio = audioRef.current;
+    if (audio) {
+      audio.ontimeupdate = null;
+      audio.onloadedmetadata = null;
+      audio.ondurationchange = null;
+      audio.onseeked = null;
+      audio.onplaying = null;
+      audio.onpause = null;
+    }
   }
 
   function beginSubtitleSequence(text: string) {
@@ -307,59 +432,39 @@ export default function VoicePanel({
 
   function finishSubtitleSequence(phrases: string[], playbackId: number) {
     if (subtitlePlaybackIdRef.current !== playbackId) return;
-    if (audioRef.current) audioRef.current.ontimeupdate = null;
     setActiveSubtitleIndex(Math.max(0, phrases.length - 1));
-    if (subtitleTimerRef.current !== null) window.clearTimeout(subtitleTimerRef.current);
-    subtitleTimerRef.current = window.setTimeout(() => {
+    if (subtitleClearTimerRef.current !== null) window.clearTimeout(subtitleClearTimerRef.current);
+    subtitleClearTimerRef.current = window.setTimeout(() => {
       if (subtitlePlaybackIdRef.current !== playbackId) return;
       setSubtitlePhrases([]);
       setActiveSubtitleIndex(0);
-      subtitleTimerRef.current = null;
+      subtitleClearTimerRef.current = null;
     }, 3200);
-  }
-
-  function startEstimatedSubtitleProgression(
-    phrases: string[],
-    playbackId: number,
-    startingIndex: number,
-  ) {
-    if (subtitlePlaybackIdRef.current !== playbackId || !phrases.length) return;
-    let index = Math.max(0, Math.min(startingIndex, phrases.length - 1));
-    setActiveSubtitleIndex(index);
-
-    const advance = () => {
-      subtitleTimerRef.current = null;
-      if (subtitlePlaybackIdRef.current !== playbackId) return;
-      if (index >= phrases.length - 1) {
-        finishSubtitleSequence(phrases, playbackId);
-        return;
-      }
-      index += 1;
-      setActiveSubtitleIndex(index);
-      const weight = estimatePhraseWeights([phrases[index]])[0];
-      subtitleTimerRef.current = window.setTimeout(advance, Math.max(850, weight * 330));
-    };
-
-    const firstWeight = estimatePhraseWeights([phrases[index]])[0];
-    subtitleTimerRef.current = window.setTimeout(advance, Math.max(850, firstWeight * 330));
   }
 
   async function playGeneratedSpeech(text: string, signal: AbortSignal) {
     const { phrases, weights, playbackId } = beginSubtitleSequence(text);
-    const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-    let activeIndex = 0;
-    let fallbackStarted = false;
     let playbackAudioUrl: string | null = null;
+    let playbackFinished = false;
+    const clearPlaybackHandlers = (audio: HTMLAudioElement) => {
+      audio.onended = null;
+      audio.onerror = null;
+      audio.ontimeupdate = null;
+      audio.onloadedmetadata = null;
+      audio.ondurationchange = null;
+      audio.onseeked = null;
+      audio.onplaying = null;
+      audio.onpause = null;
+    };
+    const updateSubtitleFromAudio = (audio: HTMLAudioElement) => {
+      if (subtitlePlaybackIdRef.current !== playbackId || !phrases.length) return;
+      const nextIndex = subtitleIndexAtTime(audio.currentTime, audio.duration, weights);
+      setActiveSubtitleIndex(nextIndex);
+    };
     const stopPlayback = () => {
       if (subtitlePlaybackIdRef.current !== playbackId) return;
       if (audioUrlRef.current) audioRef.current?.pause();
       stopSubtitleProgression();
-    };
-    const startFallback = () => {
-      if (fallbackStarted || signal.aborted) return;
-      fallbackStarted = true;
-      signal.removeEventListener("abort", stopPlayback);
-      startEstimatedSubtitleProgression(phrases, playbackId, activeIndex);
     };
     signal.addEventListener("abort", stopPlayback, { once: true });
 
@@ -383,7 +488,9 @@ export default function VoicePanel({
       audio.src = audioUrl;
       audio.onended = () => {
         if (subtitlePlaybackIdRef.current !== playbackId) return;
+        playbackFinished = true;
         signal.removeEventListener("abort", stopPlayback);
+        clearPlaybackHandlers(audio);
         stopAnimation();
         onAvatarStateChange("idle");
         setStatus("VOICE ENGINE READY");
@@ -394,53 +501,50 @@ export default function VoicePanel({
       audio.onerror = () => {
         if (subtitlePlaybackIdRef.current !== playbackId) return;
         signal.removeEventListener("abort", stopPlayback);
-        audio.onended = null;
-        audio.ontimeupdate = null;
+        clearPlaybackHandlers(audio);
         stopAnimation();
         onAvatarStateChange("idle");
         setStatus("AUDIO PLAYBACK ERROR");
         URL.revokeObjectURL(audioUrl);
         audioUrlRef.current = null;
-        startFallback();
+        setSubtitlePhrases([]);
+        setActiveSubtitleIndex(0);
       };
-      audio.ontimeupdate = () => {
+      audio.ontimeupdate = () => updateSubtitleFromAudio(audio);
+      audio.onloadedmetadata = () => updateSubtitleFromAudio(audio);
+      audio.ondurationchange = () => updateSubtitleFromAudio(audio);
+      audio.onseeked = () => updateSubtitleFromAudio(audio);
+      audio.onplaying = () => {
         if (subtitlePlaybackIdRef.current !== playbackId) return;
-        const duration = audio.duration;
-        // WAV duration is available, but Piper does not provide phrase alignment.
-        const timelineDuration = Number.isFinite(duration) && duration > 0
-          ? duration
-          : Math.max(1, totalWeight * 0.35);
-        const elapsedWeight = (audio.currentTime / timelineDuration) * totalWeight;
-        let cumulativeWeight = 0;
-        let nextIndex = phrases.length - 1;
-        for (let index = 0; index < weights.length; index++) {
-          cumulativeWeight += weights[index];
-          if (elapsedWeight <= cumulativeWeight) {
-            nextIndex = index;
-            break;
-          }
-        }
-        if (nextIndex !== activeIndex) {
-          activeIndex = nextIndex;
-          setActiveSubtitleIndex(activeIndex);
+        updateSubtitleFromAudio(audio);
+        onAvatarStateChange("speaking");
+        setStatus("SPEAKING");
+        try {
+          startAnalyser(audio);
+        } catch {
+          mouthLevelRef.current = 0;
         }
       };
-
-      startAnalyser(audio);
+      audio.onpause = () => {
+        if (subtitlePlaybackIdRef.current !== playbackId || playbackFinished) return;
+        updateSubtitleFromAudio(audio);
+        stopAnimation();
+      };
       await audio.play();
       if (signal.aborted) return;
       onAvatarStateChange("speaking");
       setStatus("SPEAKING");
     } catch (error) {
       signal.removeEventListener("abort", stopPlayback);
-      if (subtitlePlaybackIdRef.current === playbackId && !signal.aborted) startFallback();
+      if (subtitlePlaybackIdRef.current === playbackId && !signal.aborted) {
+        setSubtitlePhrases([]);
+        setActiveSubtitleIndex(0);
+      }
       if (playbackAudioUrl && audioUrlRef.current === playbackAudioUrl) {
         const audio = audioRef.current;
         if (audio) {
           audio.pause();
-          audio.onended = null;
-          audio.onerror = null;
-          audio.ontimeupdate = null;
+          clearPlaybackHandlers(audio);
           audio.removeAttribute("src");
         }
         URL.revokeObjectURL(playbackAudioUrl);
@@ -1040,6 +1144,8 @@ export default function VoicePanel({
     }
     stopSubtitleProgression();
     stopAnimation();
+    setSubtitlePhrases([]);
+    setActiveSubtitleIndex(0);
     setStatus("VOICE ENGINE READY");
     if (audioUrlRef.current) {
       URL.revokeObjectURL(audioUrlRef.current);
@@ -1052,13 +1158,18 @@ export default function VoicePanel({
     return () => {
       listeningRef.current = false;
       if (animationRef.current !== null) cancelAnimationFrame(animationRef.current);
-      if (subtitleTimerRef.current !== null) window.clearTimeout(subtitleTimerRef.current);
+      if (subtitleClearTimerRef.current !== null) window.clearTimeout(subtitleClearTimerRef.current);
       subtitlePlaybackIdRef.current += 1;
       if (audio) {
         audio.pause();
         audio.onended = null;
         audio.onerror = null;
         audio.ontimeupdate = null;
+        audio.onloadedmetadata = null;
+        audio.ondurationchange = null;
+        audio.onseeked = null;
+        audio.onplaying = null;
+        audio.onpause = null;
       }
       if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
       releaseBrowserMicrophone();
@@ -1189,13 +1300,36 @@ export default function VoicePanel({
                 ? "previous"
                 : "upcoming";
             return (
-              <span
+              <div
                 key={index}
                 className={`subtitle-phrase subtitle-${position}`}
                 aria-hidden="true"
               >
-                {phrase}
-              </span>
+                <ReactMarkdown
+                  components={{
+                    p: ({ children }) => <p className="subtitle-markdown-paragraph">{children}</p>,
+                    h1: ({ children }) => <h1 className="subtitle-markdown-heading">{children}</h1>,
+                    h2: ({ children }) => <h2 className="subtitle-markdown-heading">{children}</h2>,
+                    h3: ({ children }) => <h3 className="subtitle-markdown-heading">{children}</h3>,
+                    h4: ({ children }) => <h4 className="subtitle-markdown-heading">{children}</h4>,
+                    h5: ({ children }) => <h5 className="subtitle-markdown-heading">{children}</h5>,
+                    h6: ({ children }) => <h6 className="subtitle-markdown-heading">{children}</h6>,
+                    ul: ({ children }) => <ul className="subtitle-markdown-list">{children}</ul>,
+                    ol: ({ children }) => <ol className="subtitle-markdown-list">{children}</ol>,
+                    li: ({ children }) => <li className="subtitle-markdown-list-item">{children}</li>,
+                    blockquote: ({ children }) => <blockquote className="subtitle-markdown-quote">{children}</blockquote>,
+                    code: ({ children, className }) => (
+                      <code className={`subtitle-markdown-code${className ? " is-block" : ""}`}>
+                        {children}
+                      </code>
+                    ),
+                    pre: ({ children }) => <pre className="subtitle-markdown-pre">{children}</pre>,
+                    a: ({ children, href }) => <a href={href} rel="noreferrer">{children}</a>,
+                  }}
+                >
+                  {normalizeMarkdownForDisplay(phrase)}
+                </ReactMarkdown>
+              </div>
             );
           })}
       </div>
